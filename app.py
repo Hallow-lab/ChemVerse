@@ -8,8 +8,10 @@ Run with:  streamlit run app.py
 """
 
 import base64
+import io
 import json
 import re
+from collections import Counter
 
 import pandas as pd
 import streamlit as st
@@ -20,6 +22,18 @@ from rdkit.Chem import rdMolTransforms as rdmt
 from rdkit.Chem.Draw import rdMolDraw2D
 
 from molecules import CATEGORIES, MOLECULES
+
+from reportlab.lib import colors
+from reportlab.lib.enums import TA_CENTER
+from reportlab.lib.pagesizes import letter
+from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+from reportlab.lib.units import inch
+from reportlab.platypus import (
+    SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, Image, PageBreak,
+    KeepTogether,
+)
+from reportlab.lib.utils import ImageReader
+
 
 # ----------------------------------------------------------------------------
 # Page setup and styling
@@ -59,6 +73,7 @@ def slugify(name: str) -> str:
 
 @st.cache_data(show_spinner=False)
 def load_catalog() -> pd.DataFrame:
+    """Load molecules from the repository's molecules.py catalogue."""
     rows = []
     for name, smiles, category, desc in MOLECULES:
         mol = Chem.MolFromSmiles(smiles)
@@ -79,6 +94,8 @@ def load_catalog() -> pd.DataFrame:
 
 
 CATALOG = load_catalog()
+
+
 
 
 def get_entry(slug: str):
@@ -452,6 +469,167 @@ def render_gallery():
 
 
 # ----------------------------------------------------------------------------
+# Chemistry analysis PDF report
+# ----------------------------------------------------------------------------
+
+
+def build_analysis_report(entry: dict, props: dict, ids: dict) -> bytes:
+    """Create a structured chemistry report similar to the supplied reference PDF."""
+    mol = Chem.MolFromSmiles(entry["smiles"])
+    if mol is None:
+        raise ValueError("The molecule SMILES could not be parsed.")
+
+    buffer = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buffer, pagesize=letter, rightMargin=0.42 * inch,
+        leftMargin=0.42 * inch, topMargin=0.48 * inch,
+        bottomMargin=0.48 * inch,
+        title=f"{entry['name']} - Chemistry Analysis Report",
+        author="ChemVerse",
+    )
+    styles = getSampleStyleSheet()
+    title_style = ParagraphStyle(
+        "ReportTitle", parent=styles["Title"], fontName="Helvetica-Bold",
+        fontSize=19, leading=23, textColor=colors.HexColor("#183653"),
+        alignment=TA_CENTER, spaceAfter=12,
+    )
+    molecule_style = ParagraphStyle(
+        "MoleculeName", parent=styles["Heading1"], fontSize=16,
+        leading=20, textColor=colors.black, spaceAfter=5,
+    )
+    section_style = ParagraphStyle(
+        "Section", parent=styles["Heading2"], fontSize=12,
+        leading=15, textColor=colors.HexColor("#247477"),
+        spaceBefore=10, spaceAfter=5,
+    )
+    small_style = ParagraphStyle(
+        "Small", parent=styles["BodyText"], fontSize=7,
+        leading=9, wordWrap="CJK",
+    )
+    smiles_style = ParagraphStyle(
+        "Smiles", parent=small_style, fontName="Courier", fontSize=6.5,
+        leading=8, splitLongWords=1,
+    )
+
+    navy = colors.HexColor("#183D5D")
+    pale = colors.HexColor("#EEF3F8")
+    grid = colors.HexColor("#B9C8D5")
+    story = [
+        Paragraph("ChemVerse · Chemistry Analysis Report", title_style),
+        Paragraph(str(entry["name"]), molecule_style),
+        Paragraph("Educational report generated from the molecular structure currently loaded in ChemVerse.", styles["BodyText"]),
+        Spacer(1, 9),
+    ]
+
+    # 2D molecular diagram
+    drawer = rdMolDraw2D.MolDraw2DCairo(500, 300)
+    drawer.drawOptions().padding = 0.08
+    drawer.DrawMolecule(mol)
+    drawer.FinishDrawing()
+    png_data = drawer.GetDrawingText()
+    image_buffer = io.BytesIO(png_data)
+    story.append(Image(image_buffer, width=2.7 * inch, height=1.62 * inch, hAlign="CENTER"))
+    story.append(Paragraph("Molecular Overview", section_style))
+
+    def make_table(data, widths=None, font_size=7, repeat=True):
+        table = Table(data, colWidths=widths, repeatRows=1 if repeat else 0, hAlign="LEFT")
+        commands = [
+            ("BACKGROUND", (0, 0), (-1, 0), navy),
+            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+            ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+            ("FONTNAME", (0, 1), (-1, -1), "Helvetica"),
+            ("FONTSIZE", (0, 0), (-1, -1), font_size),
+            ("LEADING", (0, 0), (-1, -1), font_size + 1.5),
+            ("GRID", (0, 0), (-1, -1), 0.35, grid),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ("LEFTPADDING", (0, 0), (-1, -1), 3),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 3),
+            ("TOPPADDING", (0, 0), (-1, -1), 3),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+        ]
+        for row in range(1, len(data)):
+            if row % 2 == 0:
+                commands.append(("BACKGROUND", (0, row), (-1, row), pale))
+        table.setStyle(TableStyle(commands))
+        return table
+
+    overview = [["Property", "Value"]]
+    overview.extend([[str(k), str(v)] for k, v in props.items()])
+    story.append(make_table(overview, [2.75 * inch, 4.45 * inch], 7.5))
+
+    story.append(Paragraph("Canonical Isomeric SMILES", section_style))
+    story.append(Paragraph(ids["Isomeric SMILES"], smiles_style))
+
+    # Atom-level table
+    story.append(Paragraph("Atom-Level Analysis", section_style))
+    atom_headers = ["Atom index", "Element", "Atomic number", "Isotope", "Formal charge",
+                    "Aromatic", "Hybridization", "Degree", "Total valence", "Implicit H",
+                    "Explicit H", "Chiral tag"]
+    atom_rows = [atom_headers]
+    for atom in mol.GetAtoms():
+        atom_rows.append([
+            atom.GetIdx(), atom.GetSymbol(), atom.GetAtomicNum(),
+            atom.GetIsotope() if atom.GetIsotope() else "Most abundant",
+            atom.GetFormalCharge(), atom.GetIsAromatic(), str(atom.GetHybridization()),
+            atom.GetDegree(), atom.GetTotalValence(), atom.GetNumImplicitHs(),
+            atom.GetNumExplicitHs(), str(atom.GetChiralTag()),
+        ])
+    atom_widths = [0.48, 0.42, 0.55, 0.65, 0.55, 0.48, 0.66, 0.38, 0.55, 0.48, 0.48, 0.78]
+    story.append(make_table(atom_rows, [w * inch for w in atom_widths], 5.1))
+
+    # Bond-level table
+    story.append(Paragraph("Bond-Level Analysis", section_style))
+    bond_headers = ["Bond index", "Atom 1", "Element 1", "Atom 2", "Element 2",
+                    "Bond type", "Bond order", "Aromatic", "Conjugated", "In ring", "Stereo"]
+    bond_rows = [bond_headers]
+    for bond in mol.GetBonds():
+        a1, a2 = bond.GetBeginAtom(), bond.GetEndAtom()
+        bond_rows.append([
+            bond.GetIdx(), a1.GetIdx(), a1.GetSymbol(), a2.GetIdx(), a2.GetSymbol(),
+            str(bond.GetBondType()), bond.GetBondTypeAsDouble(), bond.GetIsAromatic(),
+            bond.GetIsConjugated(), bond.IsInRing(), str(bond.GetStereo()),
+        ])
+    bond_widths = [0.53, 0.42, 0.5, 0.42, 0.5, 0.65, 0.55, 0.5, 0.58, 0.42, 0.65]
+    story.append(make_table(bond_rows, [w * inch for w in bond_widths], 5.4))
+
+    story.append(Paragraph("Element Composition", section_style))
+    counts = Counter(atom.GetSymbol() for atom in mol.GetAtoms())
+    total = mol.GetNumAtoms()
+    composition = [["Element", "Atom count", "Percentage (%)"]]
+    for element in sorted(counts):
+        composition.append([element, counts[element], f"{counts[element] / total * 100:.2f}"])
+    story.append(make_table(composition, [1.2 * inch, 1.2 * inch, 1.5 * inch], 7))
+
+    story.append(Paragraph("Interpretation Notes", section_style))
+    notes = [
+        "Molecular weight and exact molecular weight are computed from the parsed structure.",
+        "cLogP is an estimate of lipophilicity, not a measured partition coefficient.",
+        "Topological polar surface area is a structural descriptor and may support early comparisons.",
+        "Hydrogen-bond counts and rotatable bonds describe structure; they do not directly predict biological or clinical outcomes.",
+        "Generated 3D coordinates are computational conformers and are not experimentally measured structures.",
+    ]
+    for note in notes:
+        story.append(Paragraph("• " + note, small_style))
+        story.append(Spacer(1, 3))
+    story.append(Spacer(1, 7))
+    story.append(Paragraph(
+        "This report is for educational purposes and is not a substitute for validated scientific, medical, or clinical advice.",
+        small_style,
+    ))
+
+    def footer(canvas, document):
+        canvas.saveState()
+        canvas.setFont("Helvetica", 7)
+        canvas.setFillColor(colors.HexColor("#667788"))
+        canvas.drawString(0.42 * inch, 0.25 * inch, "ChemVerse · Educational Chemistry Analysis")
+        canvas.drawRightString(7.95 * inch, 0.25 * inch, f"Page {document.page}")
+        canvas.restoreState()
+
+    doc.build(story, onFirstPage=footer, onLaterPages=footer)
+    return buffer.getvalue()
+
+
+# ----------------------------------------------------------------------------
 # Molecule detail page
 # ----------------------------------------------------------------------------
 
@@ -488,6 +666,18 @@ def render_detail(entry: dict):
     props, violations = compute_properties(smiles)
     ids = identifiers(smiles)
     model3d = build_3d(smiles)
+
+    try:
+        report_pdf = build_analysis_report(entry, props, ids)
+        st.download_button(
+            "📄 Generate Chemistry Analysis Report (PDF)",
+            data=report_pdf,
+            file_name=f"{slug}_chemistry_report.pdf",
+            mime="application/pdf",
+            use_container_width=True,
+        )
+    except Exception as exc:
+        st.error(f"Could not generate the chemistry report: {exc}")
 
     t2d, t3d, tprop, tsmi, tgeo = st.tabs(
         ["🖼 2D Structure", "🧊 3D View", "📊 Properties", "🔤 SMILES & Identifiers", "📐 Geometry"]
@@ -631,7 +821,7 @@ with st.sidebar:
     if st.session_state.get("custom_error"):
         st.error("That is not a valid SMILES string.")
     st.divider()
-    st.caption(f"{len(CATALOG)} molecules in the catalog. Add more in molecules.py.")
+    st.caption(f"{len(CATALOG)} molecules in the catalogue. Add more in molecules.py.")
 
 selected = st.query_params.get("mol")
 if selected:
